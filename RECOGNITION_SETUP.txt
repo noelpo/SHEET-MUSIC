@@ -1,0 +1,90 @@
+NO LIMITS SATB STUDIO
+Automatic Sheet Music Reader
+
+HOW TO USE IT
+1. Choose sheet music.
+2. Upload a clear JPG or PNG. If it is a PDF, choose the first and
+   last actual PDF pages containing the song, then Recognize music.
+3. When recognition is complete, choose Play Soprano, Play Alto,
+   Play Tenor, Play Bass or Play all recognized voices.
+4. The practice score shows note names and follows playback.
+   Change speed, repeat measures or switch Singer/Musician mode.
+5. Save practice file to avoid having to recognize the same score again.
+
+The automatic recognition engine must be connected once.
+MusicXML, MXL, MIDI and SATB files continue to work without an engine.
+The app is a single HTML frontend; true automatic reading of printed
+music requires a separate Audiveris optical music recognition process.
+
+OPTION A: ON YOUR COMPUTER (NO HOSTING FEE)
+1. Install Python 3: https://www.python.org/downloads/
+   On Windows select "Add Python to PATH" during installation.
+2. Install Audiveris from its official release page:
+   https://github.com/Audiveris/audiveris/releases
+   Audiveris 5.11.0 was used for the recognition test.
+3. Extract this ZIP into a permanent folder.
+4. Windows: double click start_windows.bat.
+   Mac/Linux: open a terminal in that folder and run
+      bash start_mac_linux.sh
+5. In your browser open http://127.0.0.1:8765
+   NOT the GitHub site. The local site connects automatically.
+6. Leave the companion running while practising.
+
+If Audiveris is not found, open a terminal in the extracted folder:
+   python score_recognition_server.py --audiveris "PATH_TO_AUDIVERIS"
+On Mac/Linux use python3. Replace PATH_TO_AUDIVERIS with the full
+path to your installed executable. On Windows it may be under
+C:\Program Files\Audiveris. On Mac it is usually inside
+/Applications/Audiveris.app/Contents/MacOS/Audiveris.
+On Linux it is usually /opt/audiveris/bin/Audiveris.
+
+OPTION B: ON AN IPHONE OR OTHER PHONE USING GITHUB PAGES
+GitHub Pages cannot run the Audiveris Java program. Hosting only
+the HTML file is NOT enough for automatic image recognition.
+A separate HTTPS recognition service must be started and kept running.
+
+1. Keep the existing GitHub website. When ready, replace its index.html
+   with the index.html in this package, keeping a backup of the old one.
+2. Deploy the Dockerfile and its two required source files
+   (index.html and score_recognition_server.py) to a Docker-capable,
+   HTTPS-enabled host. Use an x86-64 Linux instance with at least 3 GB
+   usable RAM (4 GB recommended), persistent runtime and a request
+   timeout suitable for recognition up to ten minutes. Hosting may
+   require a paid plan. The Docker build downloads Audiveris from its
+   official GitHub release. This deployment recipe has not been built
+   or deployed in the current environment.
+3. In the hosting service's private environment settings, create:
+   OMR_ACCESS_TOKEN = a private random password of at least 24 characters
+   OMR_ALLOWED_ORIGINS = https://noelpo.github.io
+   PORT = the host's assigned HTTP port (8765 if none is assigned).
+   Never put the token in the public repository or HTML.
+4. Open the service's HTTPS address. In SATB Studio, tap Connect
+   recognition engine, paste that HTTPS address and enter the private
+   access code. Tap Connect and test. Then upload sheet music.
+   The website can also be opened directly at the service's HTTPS URL.
+5. Access is restricted to the configured access code. Share it only
+   with trusted choir users. Scores go to that engine; use a host
+   you trust. The companion processes uploads in temporary folders
+   and deletes those folders when the recognition job completes.
+
+TECHNICAL CHECKS
+Local Audiveris engine tested against the supplied hymn 12 photo.
+265 recognized pitched events; playback parser produced 17 measures
+and assigned notes to Soprano, Alto, Tenor and Bass.
+A generated two-page PDF was read successfully by a PDF parser.
+The JavaScript passed its syntax check.
+Live browser playback and hosted Docker deployment could not be
+tested in this environment. No hosted engine is currently supplied.
+
+IMPORTANT
+Recognition is not guaranteed note perfect. Cropped, blurry, sideways
+or curved pages, unusual notation, crossed voices and overlapping
+noteheads may require corrections. Rotate pages when needed.
+Check the generated notation against the original before using for
+church or choir rehearsal. Printed verse text does not automatically
+repeat the music for every verse unless repeat signs are recognized.
+Complex musical directions may need correction. If a voice is not
+recognized, its playback button is disabled instead of inventing notes.
+PDF selection sends only the pages chosen, not the entire hymnal.
+Manual entry is in Advanced corrections and manual tools, not required
+for successful automatic recognition.
