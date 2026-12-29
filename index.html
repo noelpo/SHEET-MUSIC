@@ -97,5 +97,460 @@
 <ol><li>Import a saved SATB practice file, MusicXML, compressed MXL or MIDI file. PDF and photo scans can be transcribed in the included workspace. Choose a voice and staff, then click note heads and select durations. The app does not automatically recognize complete sheet music from pixels.</li><li>Choose Singer mode and select Soprano, Alto, Tenor or Bass to hear only that part. In Musician mode enable the parts you want to hear together.</li><li>Use speed, measure selection and repeat controls to practise troublesome phrases. The keyboard and note names follow playback.</li><li>Check the voice assignments and edit recognition mistakes as needed. Save a reusable SATB practice file with your corrections, or export a WAV file of the currently audible parts.</li></ol><p>Repeats and tempo changes encoded in MusicXML are supported with basic first and second endings. Complex D.C., D.S., segno, coda, ornament playback and elaborate engraving may require manual correction. MIDI note names use conventional chromatic spelling.</p><p class="sub">Keyboard shortcuts: Space to play or pause, Left and Right to seek one beat. The app uses synthesized instrument tones, not sung lyrics.</p>
 </div></dialog>
 
-<!-- Mozilla PDF.js 5.6.205, Apache License 2.0. License included below. -->
-<script id="pdf-module" type
+<!-- Mozilla PDF.js 5.6.205 (Apache License 2.0) loads from jsDelivr when a PDF is opened. -->
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const PARTS={S:{name:'Soprano',color:'#287cda',tint:'#eaf3ff',clef:'treble'},A:{name:'Alto',color:'#15917c',tint:'#e8f7f2',clef:'treble'},T:{name:'Tenor',color:'#b16a26',tint:'#fff4e8',clef:'bass'},B:{name:'Bass',color:'#8661c5',tint:'#f2ecfc',clef:'bass'},O:{name:'Other',color:'#647c90',tint:'#eef3f6',clef:'treble'}};
+const LETTERS=['C','D','E','F','G','A','B'],PCS={C:0,D:2,E:4,F:5,G:7,A:9,B:11},SHARP=['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'],FLAT=['C','D♭','D','E♭','E','F','G♭','G','A♭','A','B♭','B'];
+let model=null,mode='musician',solo='S',enabled=new Set(['S','A','T','B','O']),volumes={S:.82,A:.72,T:.72,B:.76,O:.7},selectedId=null,scanFile=null,sourceURL=null;
+let ctx=null,masterGain=null,playing=false,position=0,baseBeat=0,baseClock=0,nextEvent=0,scheduler=null,raf=null,activeNodes=new Set(),eventsSorted=[],speed=1,trans=0,sound='piano',lastMeasure=-1,lastHighlight='',lastScroll=0;
+let nextId=1,usedFlat=false;
+const safeText=(s)=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
+const med=a=>{let b=a.slice().sort((x,y)=>x-y);return b.length?b[Math.floor(b.length/2)]:60;};
+const fmtTime=x=>{x=Math.max(0,Math.floor(x||0));return Math.floor(x/60)+':'+String(x%60).padStart(2,'0')};
+function pitchName(m,flat=usedFlat){m=Math.round(m);return (flat?FLAT:SHARP)[((m%12)+12)%12]+(Math.floor(m/12)-1)}
+function parsePitch(s){const a=String(s).trim().match(/^([A-Ga-g])([#♯b♭]{0,2})(-?\d+)$/);if(!a)throw Error('Invalid pitch: '+s);const step=a[1].toUpperCase(),alter=[...a[2]].reduce((x,c)=>x+(c==='#'||c==='♯'?1:-1),0),oct=+a[3],m=12*(oct+1)+PCS[step]+alter;if(m<0||m>127)throw Error('Pitch outside MIDI range: '+s);return {midi:m,step,alter,octave:oct} }
+function shownName(e){if(trans!==0||!e.step)return pitchName(clamp(e.midi+trans,0,127));return e.step+(e.alter>0?'♯'.repeat(e.alter):e.alter<0?'♭'.repeat(-e.alter):'')+e.octave}
+function elChildren(el,name){return Array.from(el?.children||[]).filter(x=>x.localName===name)}
+function child(el,name){return elChildren(el,name)[0]}
+function tx(el,name,fallback=''){return child(el,name)?.textContent?.trim()??fallback}
+function num(el,name,fallback=0){let v=tx(el,name,'');return v!==''&&Number.isFinite(+v)?+v:fallback}
+function descendants(el,name){return Array.from(el?.getElementsByTagNameNS('*',name)||[])}
+function partHint(s){s=String(s).toLowerCase().trim();if(/\b(soprano|sopranos|sopr|sop|descant|treble)\b/.test(s)||/^(s|s\.)$/.test(s))return 'S';if(/\b(alto|altos|contralto|alt)\b/.test(s)||/^(a|a\.)$/.test(s))return 'A';if(/\b(tenor|tenors|ten)\b/.test(s)||/^(t|t\.)$/.test(s))return 'T';if(/\b(bass|basses|baritone|bas)\b/.test(s)||/^(b|b\.)$/.test(s))return 'B';return null}
+function keyName(f,mode='major'){const majors=['C♭','G♭','D♭','A♭','E♭','B♭','F','C','G','D','A','E','B','F♯','C♯'];const minors=['A♭','E♭','B♭','F','C','G','D','A','E','B','F♯','C♯','G♯','D♯','A♯'];return (mode==='minor'?minors:majors)[clamp(f+7,0,14)]+' '+mode}
+function status(msg,kind=''){let el=$('importStatus');el.textContent=msg;el.className='status '+kind}
+function makeEvent(obj){return {id:nextId++,lyric:'',velocity:.78,...obj}}
+function source(id,label,events,partId,staff,voice){return {id,label,events,partId,staff,voice,assignment:null}}
+function assignSources(sources,warnings){
+ // Prefer explicit SATB part names; otherwise use staff and pitch order.
+ const groups=new Map();for(const s of sources){if(!groups.has(s.partId))groups.set(s.partId,[]);groups.get(s.partId).push(s)}
+ for(const s of sources){const distinct=groups.get(s.partId);if(distinct.length===1)s.assignment=partHint(s.label)}
+ let un=sources.filter(s=>!s.assignment);
+ // Two-staff hymnals may have many short voice fragments, or chord notes in one stream.
+ // Keep all recognized pitches; infer upper/lower staff lanes without inventing notes.
+ const staffs=new Map();
+ for(const st of sources){let key=st.partId+'|'+st.staff;if(!staffs.has(key))staffs.set(key,[]);staffs.get(key).push(st)}
+ const staffGroups=[...staffs.values()];
+ const hasChord=ss=>{const seen=new Set();return ss.some(st=>st.events.some(e=>{const k=e.start.toFixed(5);if(seen.has(k))return true;seen.add(k);return false}))};
+ if(un.length===sources.length && staffGroups.length===2 && staffGroups.some(hasChord)){
+  const sorted=staffGroups.sort((a,b)=>med(b.flatMap(s=>s.events.map(e=>e.midi)))-med(a.flatMap(s=>s.events.map(e=>e.midi))));
+  let split=[];
+  for(let i=0;i<2;i++){
+   const group=sorted[i], by=new Map();
+   const staffMedian=med(group.flatMap(s=>s.events.map(e=>e.midi)));
+   const counts=new Map(group.map(s=>[s.id,[0,0]]));
+   for(const st of group)for(const e of st.events){let k=e.start.toFixed(5);if(!by.has(k))by.set(k,[]);by.get(k).push({...e,sourceId:st.id})}
+   const entries=[...by.values()].sort((a,b)=>a[0].start-b[0].start);
+   for(const arr of entries){arr.sort((a,b)=>b.midi-a.midi);if(arr.length>1)for(let j=0;j<arr.length;j++)counts.get(arr[j].sourceId)[j===0?0:1]++}
+   let hi=[],lo=[],until=[-1,-1];
+   for(const arr of entries){
+    if(arr.length>1){hi.push(arr[0]);lo.push(...arr.slice(1));until[0]=arr[0].start+arr[0].duration;until[1]=Math.max(...arr.slice(1).map(e=>e.start+e.duration));continue}
+    const e=arr[0],c=counts.get(e.sourceId),at=e.start;
+    let lane=until[0]>at+.01&&until[1]<=at+.01?1:until[1]>at+.01&&until[0]<=at+.01?0:c[0]===c[1]?(e.midi>=staffMedian?0:1):c[0]>c[1]?0:1;
+    (lane?lo:hi).push(e);until[lane]=e.start+e.duration;
+   }
+   const base=group[0],codes=i===0?['S','A']:['T','B'];
+   for(const [j,ev] of [hi,lo].entries())if(ev.length)split.push({...base,id:base.id+'_'+(j?'lower':'upper'),label:(i===0?'Upper staff':'Lower staff')+(j?' · lower notes':' · upper notes'),events:ev,assignment:codes[j]});
+  }
+  warnings.push('Shared-staff voices were inferred from pitch position, written voice streams and note timing. Review the SATB assignments; crossings and recognition errors may require editing.');
+  return split;
+ }
+ if(un.length===sources.length&&staffGroups.length===1&&sources.length===1&&hasChord(sources)){
+  const st=sources[0],by=new Map();for(const e of st.events){let k=e.start.toFixed(5);if(!by.has(k))by.set(k,[]);by.get(k).push(e)}
+  let lanes=[[],[],[],[]];for(const arr of by.values()){arr.sort((a,b)=>b.midi-a.midi);for(let j=0;j<arr.length;j++)lanes[Math.min(j,3)].push(arr[j])}
+  warnings.push('A single chord track was split into pitch lanes. Review the SATB assignments.');
+  return lanes.map((e,i)=>({...st,id:st.id+'_'+i,label:st.label+' · pitch lane '+(i+1),events:e,assignment:['S','A','T','B'][i]})).filter(st=>st.events.length);
+ }
+ const remaining=sources.filter(s=>!s.assignment).sort((a,b)=>med(b.events.map(x=>x.midi))-med(a.events.map(x=>x.midi)));
+ const taken=new Set(sources.map(s=>s.assignment).filter(Boolean));
+ if(remaining.length){
+  const avail=['S','A','T','B'].filter(p=>!taken.has(p));
+  if(remaining.length===2&&avail.length===4){remaining[0].assignment='S';remaining[1].assignment='B'}
+  else for(let i=0;i<remaining.length;i++)remaining[i].assignment=avail[i]||'O';
+  warnings.push('Unnamed or shared-staff tracks were assigned using pitch range. Check Manage voice assignments.');
+ }
+ return sources;
+}
+function tieMerge(events){const pending=new Map(),out=[];for(const e of events.sort((a,b)=>a.start-b.start||a.midi-b.midi)){const k=e.midi+'|'+e.sourceId;let old=pending.get(k);if(e.tieStop&&old&&Math.abs(old.start+old.duration-e.start)<.011){old.duration+=e.duration;if(!e.tieStart)pending.delete(k);continue;}out.push(e);if(e.tieStart)pending.set(k,e);else pending.delete(k)}return out}
+// MusicXML parses durations, backups, chord onsets, parts, staves, voice streams and repeats.
+function parseMusicXML(xml,filename='Imported score'){
+ const doc=new DOMParser().parseFromString(xml,'application/xml');if(doc.querySelector('parsererror'))throw Error('The MusicXML file is not valid.');
+ const root=doc.documentElement;let warnings=[];let defs=new Map();
+ for(const p of descendants(root,'score-part')){const id=p.getAttribute('id');defs.set(id,tx(p,'part-name',id)||id)}
+ let parts=[];
+ if(root.localName==='score-partwise'){parts=elChildren(root,'part').map(p=>({id:p.getAttribute('id'),measures:elChildren(p,'measure')}))}
+ else if(root.localName==='score-timewise'){const by=new Map();for(const m of elChildren(root,'measure'))for(const p of elChildren(m,'part')){const id=p.getAttribute('id');if(!by.has(id))by.set(id,[]);let mm=doc.createElement('measure');mm.setAttribute('number',m.getAttribute('number')||'');for(const c of p.children)mm.append(c.cloneNode(true));by.get(id).push(mm)}parts=[...by].map(([id,measures])=>({id,measures}))}
+ else throw Error('Expected a MusicXML score-partwise or score-timewise document.');
+ if(!parts.length)throw Error('No score parts found.');
+ const title=tx(root,'movement-title')||tx(child(root,'work'),'work-title')||filename.replace(/\.[^.]+$/,'');
+ let meter={beats:4,beatType:4},firstMeter=null,key='Unknown key',fifths=0,measureInfo=[],rawStreams=new Map(),directions=[],complex=false,unpitched=0,grace=0;
+ for(let pi=0;pi<parts.length;pi++){
+  const {id,measures}=parts[pi];let div=1,time={beats:4,beatType:4},chromatic=0;
+  for(let mi=0;mi<measures.length;mi++){
+   const m=measures[mi];let info=measureInfo[mi]||(measureInfo[mi]={label:m.getAttribute('number')||String(mi+1),len:0,nominal:4,forward:false,backward:0,endings:[],tempo:[],raw:mi});
+   let cursor=0,lastStart=0,max=0;let nominal=time.beats*4/time.beatType;
+   for(const c of Array.from(m.children)){
+    switch(c.localName){
+    case 'attributes':{
+     div=num(c,'divisions',div)||1;const t=child(c,'time');if(t){let raw=tx(t,'beats','4');let beats=raw.split('+').reduce((a,x)=>a+(+x||0),0),beatType=num(t,'beat-type',4);time={beats:beats||4,beatType:beatType||4};nominal=time.beats*4/time.beatType;if(!firstMeter)firstMeter={...time}}
+     const k=child(c,'key');if(k&&key==='Unknown key'){fifths=num(k,'fifths',0);key=keyName(fifths,tx(k,'mode','major')||'major')}
+     const tr=child(c,'transpose');if(tr)chromatic=num(tr,'chromatic',0)+12*num(tr,'octave-change',0);
+     break;}
+    case 'backup':cursor=Math.max(0,cursor-num(c,'duration')/div);break;
+    case 'forward':cursor+=num(c,'duration')/div;max=Math.max(max,cursor);break;
+    case 'direction':{
+     let at=Math.max(0,cursor+num(c,'offset',0)/div),bpm=null;const snd=child(c,'sound');if(snd?.getAttribute('tempo'))bpm=+snd.getAttribute('tempo');
+     if(!bpm){const met=descendants(c,'metronome')[0];if(met){let units={'whole':4,'half':2,'quarter':1,'eighth':.5,'16th':.25};let unit=units[tx(met,'beat-unit')]||1;if(descendants(met,'beat-unit-dot').length)unit*=1.5;bpm=num(met,'per-minute',0)*unit}}
+     if(bpm>10&&bpm<500)info.tempo.push({at,bpm});
+     if(snd&&['dacapo','dalsegno','tocoda','fine'].some(x=>snd.hasAttribute(x)))complex=true;
+     if(descendants(c,'words').some(x=>/D\.?\s*[CS]\.?|coda|segno/i.test(x.textContent)))complex=true;
+     break;}
+    case 'barline':{
+     for(const repeat of elChildren(c,'repeat')){if(repeat.getAttribute('direction')==='forward')info.forward=true;if(repeat.getAttribute('direction')==='backward')info.backward=clamp(+(repeat.getAttribute('times')||2),2,8)}
+     for(const en of elChildren(c,'ending')){info.endings.push({type:en.getAttribute('type'),nums:(en.getAttribute('number')||'').split(/[, ]+/).map(Number).filter(Boolean)})}
+     break;}
+    case 'note':{
+     if(child(c,'grace')){grace++;break}const duration=num(c,'duration')/div;if(duration<=0)break;
+     const isChord=!!child(c,'chord');let at=isChord?lastStart:cursor;if(!isChord){lastStart=cursor;cursor+=duration}
+     max=Math.max(max,at+duration,cursor);if(child(c,'rest'))break;
+     const p=child(c,'pitch');if(!p){unpitched++;break}
+     const step=tx(p,'step'),alter=num(p,'alter',0),octave=num(p,'octave',4);if(!(step in PCS))break;
+     const midi=(octave+1)*12+PCS[step]+alter+chromatic;const staff=tx(c,'staff','1'),voice=tx(c,'voice','1'),sid=id+'|'+staff+'|'+voice;
+     let st=rawStreams.get(sid);if(!st){st=source(sid,(defs.get(id)||id)+' · staff '+staff+' / voice '+voice,[],id,staff,voice);rawStreams.set(sid,st)}
+     const lyric=elChildren(c,'lyric')[0],l=lyric?descendants(lyric,'text').map(x=>x.textContent).join(' '):'';const ties=[...elChildren(c,'tie'),...descendants(child(c,'notations'),'tied')].map(x=>x.getAttribute('type'));
+     st.events.push(makeEvent({midi,step:chromatic?null:step,alter,octave,duration,localStart:at,rawMeasure:mi,sourceId:sid,lyric:l,tieStart:ties.includes('start'),tieStop:ties.includes('stop'),type:tx(c,'type'),dots:elChildren(c,'dot').length}));
+     break;}
+    }
+   }
+   info.len=Math.max(info.len,max);info.nominal=nominal;
+  }
+ }
+ if(!rawStreams.size)throw Error('No pitched notes were found in the score.');
+ if(grace)warnings.push(grace+' grace notes were omitted from measured playback.');if(unpitched)warnings.push(unpitched+' unpitched notes were omitted.');if(complex)warnings.push('Complex D.C./D.S./coda navigation is not expanded. Use measure playback or correct the source first.');
+ // Assign meaningful part labels for explicitly named single-stream parts.
+ for(const s of rawStreams.values()){let count=[...rawStreams.values()].filter(t=>t.partId===s.partId).length;if(count===1)s.label=defs.get(s.partId)||s.label}
+ // Build basic repeat playback order incl. first/second endings.
+ let order=[],anchor=0,passes=new Map(),endingNums=[],currentPass=1,i=0,guard=0,lastRepeatPass=1;
+ for(const m of measureInfo){if(!m.len)m.len=m.nominal||4;let st=m.endings.find(e=>e.type==='start');if(st)endingNums=st.nums;m.endingNums=endingNums.slice();if(m.endings.some(e=>e.type==='stop'||e.type==='discontinue'))endingNums=[]}
+ while(i<measureInfo.length&&guard++<Math.max(100,measureInfo.length*12)){
+  const m=measureInfo[i];if(m.forward){anchor=i;if(!passes.has(i))passes.set(i,1);currentPass=passes.get(i)}
+  const pass=currentPass||lastRepeatPass||1,include=!m.endingNums.length||m.endingNums.includes(pass);
+  if(include)order.push(i);
+  if(m.backward){const now=passes.get(anchor)||1;if(now<m.backward){passes.set(anchor,now+1);currentPass=now+1;i=anchor;continue}else{lastRepeatPass=now;currentPass=now;passes.delete(anchor);anchor=i+1}}
+  else if(!m.endingNums.length&&i>anchor&&lastRepeatPass>1){currentPass=lastRepeatPass}
+  i++;
+ }
+ if(guard>=Math.max(100,measureInfo.length*12))warnings.push('A complex repeat was truncated to prevent an endless playback loop.');
+ if(!order.length)order=measureInfo.map((_,k)=>k);
+ let measures=[],at=0,tempo=[];for(const raw of order){const m=measureInfo[raw];const len=m.len||m.nominal;measures.push({label:m.label,start:at,duration:len,rawIndex:raw});for(const t of m.tempo)tempo.push({beat:at+t.at,bpm:t.bpm});at+=len}
+ let sources=[...rawStreams.values()].map(s=>{let ev=[];let by=new Map();for(const e of s.events){if(!by.has(e.rawMeasure))by.set(e.rawMeasure,[]);by.get(e.rawMeasure).push(e)}for(let mi=0;mi<measures.length;mi++){let m=measures[mi];for(const e of by.get(m.rawIndex)||[])ev.push({...e,id:nextId++,start:m.start+e.localStart,measure:mi})}return {...s,events:tieMerge(ev)}});
+ return finalize({title,key,fifths,meter:firstMeter||meter,measures,tempo,length:at,sources:assignSources(sources,warnings),warnings,format:'MusicXML'});
+}
+function finalize(m){if(m.sources.reduce((n,s)=>n+s.events.length,0)>150000)throw Error("Score too large. Split it into shorter pieces.");m.tempo=normalizeTempo(m.tempo);m.length=Math.max(.01,m.length||0);for(const s of m.sources)for(const e of s.events)m.length=Math.max(m.length,e.start+e.duration);m.measures=m.measures||makeMeasures(m.length,m.meter);m.events=[];for(const s of m.sources)for(const e of s.events)m.events.push({...e,part:e.overridePart||s.assignment||'O',sourceId:s.id});m.events.sort((a,b)=>a.start-b.start||b.midi-a.midi);return m}
+function normalizeTempo(t){const map=new Map([[0,80]]);for(const e of t||[])if(Number.isFinite(e.beat)&&e.bpm>0)map.set(e.beat,e.bpm);const a=[...map].map(([beat,bpm])=>({beat,bpm})).sort((a,b)=>a.beat-b.beat);let secs=0;for(let i=0;i<a.length;i++){if(i)secs+=(a[i].beat-a[i-1].beat)*60/a[i-1].bpm;a[i].sec=secs}return a}
+function makeMeasures(length,meter){let l=meter.beats*4/meter.beatType||4;let arr=[];for(let s=0,i=0;s<length-.0001;s+=l,i++)arr.push({label:String(i+1),start:s,duration:Math.min(l,length-s),rawIndex:i});return arr.length?arr:[{label:'1',start:0,duration:l,rawIndex:0}]}
+function beatToSec(beat){let t=model.tempo[0];for(const v of model.tempo){if(v.beat>beat)break;t=v}return t.sec+(beat-t.beat)*60/t.bpm}
+function secToBeat(sec){let t=model.tempo[0];for(const v of model.tempo){if(v.sec>sec)break;t=v}return t.beat+(sec-t.sec)*t.bpm/60}
+function currentBeat(){if(!playing)return position;let elapsed=(ctx.currentTime-baseClock)*speed;return clamp(secToBeat(beatToSec(baseBeat)+Math.max(0,elapsed)),0,model.length)}
+// MIDI format 0 and 1, PPQ, tempo map, note on/off and channels.
+function parseMIDI(buf,filename){
+ const a=new Uint8Array(buf),dv=new DataView(buf);let p=0;
+ const readStr=n=>{let s=String.fromCharCode(...a.slice(p,p+n));p+=n;return s},u16=()=>{let x=dv.getUint16(p);p+=2;return x},u32=()=>{let x=dv.getUint32(p);p+=4;return x};
+ if(readStr(4)!=='MThd')throw Error('Invalid MIDI header.');let h=u32(),format=u16(),tracks=u16(),ppq=u16();if(ppq&0x8000)throw Error('SMPTE MIDI timing is not supported. Export PPQ MIDI.');if(format===2)throw Error('MIDI format 2 contains separate songs. Export format 0 or 1.');p=8+h;
+ let streams=[],tempo=[{beat:0,bpm:120}],len=0,meter={beats:4,beatType:4},warnings=[];
+ for(let ti=0;ti<tracks&&p<a.length;ti++){if(readStr(4)!=='MTrk')throw Error('Invalid MIDI track.');let chunk=u32(),end=p+chunk,tick=0,running=0,name='Track '+(ti+1),notes=new Map(),completed=new Map();const vlq=()=>{let n=0,k=0,b;do{if(p>=end||k++>4)throw Error('Invalid MIDI variable length.');b=a[p++];n=(n<<7)|(b&127)}while(b&128);return n};
+  while(p<end){tick+=vlq();let s=a[p++];if(s<128){if(!running)throw Error('Invalid MIDI running status.');p--;s=running}else if(s<240)running=s;
+   if(s===255){let type=a[p++],l=vlq(),data=a.slice(p,p+l);p+=l;if(type===3)name=new TextDecoder().decode(data);if(type===0x51&&l===3){let micro=(data[0]<<16)|(data[1]<<8)|data[2];if(micro)tempo.push({beat:tick/ppq,bpm:60000000/micro})}if(type===0x58&&l>=2&&tick===0)meter={beats:data[0],beatType:2**data[1]};if(type===0x2f)break;continue}
+   if(s===240||s===247){const skip=vlq();p+=skip;continue}
+   let cmd=s&240,ch=s&15,n=a[p++],v=(cmd===192||cmd===208)?0:a[p++];if(ch===9)continue;
+   if(cmd===144&&v>0){let k=ch+':'+n;if(!notes.has(k))notes.set(k,[]);notes.get(k).push({tick,v})}else if(cmd===128||(cmd===144&&v===0)){let k=ch+':'+n,arr=notes.get(k);if(arr?.length){let st=arr.shift();if(!completed.has(ch))completed.set(ch,[]);completed.get(ch).push(makeEvent({midi:n,start:st.tick/ppq,duration:Math.max(1,tick-st.tick)/ppq,velocity:st.v/127}));len=Math.max(len,tick/ppq)}}
+  }
+  p=end;for(const [ch,ev] of completed){let sid='m'+ti+'c'+ch;streams.push(source(sid,name+(completed.size>1?' · ch '+(ch+1):''),ev,'m'+ti,ch,1))}
+ }
+ if(!streams.length)throw Error('MIDI has no pitched notes.');
+ warnings.push('MIDI note spelling and SATB part assignment may need adjustment. Lyrics are not included in this MIDI reader.');
+ return finalize({title:filename.replace(/\.[^.]+$/,''),key:'MIDI • key not specified',fifths:0,meter,measures:makeMeasures(len,meter),tempo,length:len,sources:assignSources(streams,warnings),warnings,format:'MIDI'});
+}
+// MXL (ZIP) decompression using browser-native Deflate. Read central directory for data-descriptor ZIPs.
+async function unzipMXL(buf){
+ const a=new Uint8Array(buf),v=new DataView(buf);let e=-1;
+ for(let i=a.length-22;i>=Math.max(0,a.length-65557);i--)if(v.getUint32(i,true)===0x06054b50){e=i;break}
+ if(e<0)throw Error('Invalid MXL archive.');let count=v.getUint16(e+10,true),offset=v.getUint32(e+16,true),files=new Map();
+ if(count>3000)throw Error('Archive contains too many files.');
+ for(let i=0;i<count;i++){if(v.getUint32(offset,true)!==0x02014b50)throw Error('Invalid ZIP directory.');let method=v.getUint16(offset+10,true),size=v.getUint32(offset+20,true),usize=v.getUint32(offset+24,true),nl=v.getUint16(offset+28,true),xl=v.getUint16(offset+30,true),cl=v.getUint16(offset+32,true),local=v.getUint32(offset+42,true),name=new TextDecoder().decode(a.slice(offset+46,offset+46+nl));if(usize>80*1024*1024)throw Error('MXL entry too large.');files.set(name,{method,size,local});offset+=46+nl+xl+cl}
+ async function read(name){let f=files.get(name);if(!f)throw Error('Missing MXL entry '+name);let st=f.local+30+v.getUint16(f.local+26,true)+v.getUint16(f.local+28,true);let bytes=a.slice(st,st+f.size);if(f.method===8){if(!('DecompressionStream' in window))throw Error('This browser cannot decompress MXL. Export uncompressed MusicXML.');bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer())}else if(f.method!==0)throw Error('Unsupported MXL compression.');return new TextDecoder().decode(bytes)}
+ let chosen=null;if(files.has('META-INF/container.xml')){let c=new DOMParser().parseFromString(await read('META-INF/container.xml'),'application/xml');chosen=descendants(c,'rootfile')[0]?.getAttribute('full-path')}
+ if(!chosen)chosen=[...files.keys()].find(n=>/\.(musicxml|xml)$/i.test(n)&&!n.startsWith('META-INF/'));
+ if(!chosen)throw Error('No MusicXML file found inside MXL.');return read(chosen)
+}
+function example(){
+ // Newly written four-part exercise, not taken from a published song.
+ const pat={S:['E4:1','G4:1','A4:1','G4:1','F4:2','E4:2','G4:1','F4:1','D4:2','E4:1','D4:1','C4:2'],A:['C4:1','E4:1','F4:1','E4:1','D4:2','C4:2','E4:1','D4:1','B3:2','C4:1','B3:1','G3:2'],T:['G3:2','C4:2','A3:2','G3:2','C4:1','A3:1','G3:2','G3:2','E3:2'],B:['C3:2','F3:1','C3:1','D3:2','C3:2','E3:1','F3:1','G2:2','C3:1','G2:1','C3:2']};
+ return buildManual('Four voice warmup',80,'4/4',pat,true)
+}
+function buildManual(title,bpm,time,pat,demo=false){
+ let sources=[],max=0;for(const code of ['S','A','T','B']){let at=0,ev=[];let tokens=Array.isArray(pat[code])?pat[code]:String(pat[code]||'').trim().split(/[\s,|]+/).filter(Boolean);
+ for(const tok of tokens){let [p,d]=tok.split(':');let du=d===undefined?1:+d;if(!Number.isFinite(du)||du<=0||du>64)throw Error('Invalid duration: '+tok);if(!/^R$/i.test(p))for(const pitch of p.split('+'))ev.push(makeEvent({...parsePitch(pitch),start:at,duration:du,sourceId:code}));at+=du}
+ if(ev.length){let s=source(code,PARTS[code].name,ev,code,1,1);s.assignment=code;sources.push(s)}max=Math.max(max,at)}
+ if(!sources.length)throw Error('Enter at least one pitched note.');const [beats,beatType]=time.split('/').map(Number);return finalize({title:title||'My score',key:demo?'C major':'Key not specified',fifths:0,meter:{beats,beatType},tempo:[{beat:0,bpm}],length:max,measures:makeMeasures(max,{beats,beatType}),sources,warnings:[],format:demo?'Original exercise':'Manual notes'})
+}
+function availableParts(){return Object.keys(PARTS).filter(p=>model.events.some(e=>e.part===p))}
+function audibleParts(){return mode==='singer'?new Set([solo]):new Set([...enabled].filter(p=>availableParts().includes(p)))}
+function visibleParts(){const a=availableParts();return mode==='singer'?[solo]:a.filter(p=>enabled.has(p))}
+function setModel(m){stop();model=m;usedFlat=m.fifths<0;enabled=new Set(availableParts());solo=availableParts()[0]||'S';position=0;selectedId=null;lastMeasure=-1;lastHighlight='';lastScroll=-1;trans=0;$('transpose').value='0';$('loop').checked=false;$('loopStart').max=$('loopEnd').max=m.measures.length;$('loopStart').value=1;$('loopEnd').value=m.measures.length;$('seek').max=m.length;$('seek').value=0;renderAll();status(m.format+' loaded. '+m.events.length+' notes • '+m.measures.length+' measures. ',m.warnings.length?'warn':'ok')}
+function renderAll(){renderHeading();renderVoices();renderScore();renderKeyboard();renderNow([]);refreshTransport();updateUI(true)}
+function renderHeading(){$('scoreTitle').textContent=model.title;$('scoreInfo').textContent=model.format+' · '+model.key+' · '+model.meter.beats+'/'+model.meter.beatType+' · '+Math.round(model.tempo[0].bpm)+' BPM · '+model.measures.length+' measures';$('scoreSubtitle').textContent=mode==='singer'?PARTS[solo].name+' only':visibleParts().length+' selected voice parts';$('modeBadge').textContent=mode==='singer'?PARTS[solo].name+' only':'All selected voices';$('modeNote').textContent=mode==='singer'?'Choose one voice to hear and see only that part.':'Play selected voices together. Mute any part to focus on a combination.';$('singerBtn').classList.toggle('selected',mode==='singer');$('musicianBtn').classList.toggle('selected',mode==='musician');$('singerBtn').setAttribute('aria-pressed',mode==='singer');$('musicianBtn').setAttribute('aria-pressed',mode==='musician');$('scoreWarning').textContent=model.warnings.join(' ');$('scoreWarning').classList.toggle('hidden',!model.warnings.length);$('selectAllBtn').classList.toggle('hidden',mode==='singer')}
+function renderVoices(){let list=$('voiceList');list.innerHTML='';for(const [p,part] of Object.entries(PARTS)){let ns=model.events.filter(e=>e.part===p);if(p==='O'&&!ns.length)continue;let active=mode==='singer'?solo===p:enabled.has(p);let d=document.createElement('div');d.className='voice '+(active&&ns.length?'active':'off');d.style.setProperty('--part',part.color);d.style.setProperty('--tint',part.tint);d.innerHTML='<span class="voice-letter">'+p+'</span><div><div class="voice-name">'+part.name+'</div><div class="voice-count">'+(ns.length?ns.length+' notes':'No notes assigned')+'</div></div><button '+(!ns.length?'disabled ':'')+'class="'+(active&&ns.length?'listen':'')+'" aria-label="'+(mode==='singer'?'Select ':'Toggle ')+part.name+'">'+(mode==='singer'?(active?'Selected':'Select'):(active?'On':'Muted'))+'</button><div class="volume-row"><span>Volume</span><input aria-label="'+part.name+' volume" type="range" min="0" max="100" value="'+Math.round(volumes[p]*100)+'"></div>';d.querySelector('button').onclick=()=>{if(mode==='singer'){solo=p}else if(enabled.has(p)){enabled.delete(p)}else enabled.add(p);reschedule(()=>{renderHeading();renderVoices();renderScore();renderNow([])})};d.querySelector('input').oninput=e=>{volumes[p]=+e.target.value/100;reschedule(()=>{})};list.append(d)}}
+const SVGNS='http://www.w3.org/2000/svg';
+function svg(tag,attrs={},text){let n=document.createElementNS(SVGNS,tag);for(let [k,v] of Object.entries(attrs))n.setAttribute(k,v);if(text!==undefined)n.textContent=text;return n}
+function diatonic(e){if(trans===0&&e.step)return e.octave*7+LETTERS.indexOf(e.step);let p=pitchName(e.midi+trans).match(/^([A-G])[♯♭]?(-?\d+)$/);return (+p[2])*7+LETTERS.indexOf(p[1])}
+function notationHeightForPart(p,events){
+ const bottom=PARTS[p].clef==='treble'?4*7+2:2*7+4;
+ let low=0,high=8;for(const e of events){let d=diatonic(e)-bottom;low=Math.min(low,d);high=Math.max(high,d)}
+ // Allow ledger lines while avoiding extreme heights for exotic scores.
+ let above=Math.max(0,Math.min(12,high-8)),below=Math.max(0,Math.min(12,-low));return {height:112+(above+below)*4,bottom:62+above*4,base:bottom};
+}
+function measureOf(b){let a=model.measures;let lo=0,hi=a.length;while(lo+1<hi){let m=(lo+hi)>>1;if(a[m].start<=b+.000001)lo=m;else hi=m}return lo}
+function renderScore(){
+ let grid=$('scoreGrid');grid.innerHTML='';const parts=visibleParts(),show=$('showNames').checked;
+ if(!parts.length){grid.style.minWidth='0';grid.innerHTML='<div class="status">No voice is enabled. Choose a voice to display the score.</div>';return}
+ grid.style.minWidth='max-content';
+ const heights=Object.fromEntries(parts.map(p=>[p,notationHeightForPart(p,model.events.filter(e=>e.part===p))]));
+ for(let mi=0;mi<model.measures.length;mi++){
+  const m=model.measures[mi],end=m.start+m.duration;
+  let relevant=model.events.filter(e=>parts.includes(e.part)&&e.start<end-.00001&&e.start+e.duration>m.start+.00001);
+  const onsets=new Set(relevant.map(e=>Math.max(e.start,m.start).toFixed(4))).size;
+  const W=clamp(124+onsets*30,225,900);
+  let card=document.createElement('div');card.className='measure';card.id='measure-'+mi;card.style.width=W+'px';
+  let head=document.createElement('div');head.className='measure-top';let name=document.createElement('span');name.textContent='Measure '+m.label+(mi+1!==+m.label?' · '+(mi+1):'');head.append(name);let btn=document.createElement('button');btn.textContent='Start here';btn.onclick=()=>seekTo(m.start);head.append(btn);card.append(head);
+  for(const p of parts){
+   const part=PARTS[p],dims=heights[p],H=dims.height,bottom=dims.bottom,base=dims.base;
+   let row=svg('svg',{width:W,height:H,viewBox:'0 0 '+W+' '+H,class:'staff-row','aria-label':part.name+' measure '+m.label});
+   row.append(svg('text',{x:9,y:16,'font-size':11,'font-weight':750,fill:part.color},part.name));
+   row.append(svg('text',{x:10,y:bottom-5,'font-size':28,fill:'#2b3a46','font-family':'Noto Music,Segoe UI Symbol,serif'},part.clef==='treble'?'𝄞':'𝄢'));
+   const left=40,right=W-16;
+   for(let k=0;k<5;k++)row.append(svg('line',{x1:left-3,y1:bottom-k*8,x2:right+4,y2:bottom-k*8,stroke:'#718291','stroke-width':.8}));
+   row.append(svg('line',{x1:right+4,y1:bottom-32,x2:right+4,y2:bottom,stroke:'#516575','stroke-width':1}));
+   let epart=relevant.filter(e=>e.part===p).sort((a,b)=>a.start-b.start||b.midi-a.midi),clusters=new Map();
+   for(const e of epart){let k=Math.max(e.start,m.start).toFixed(5);if(!clusters.has(k))clusters.set(k,[]);clusters.get(k).push(e)}
+   if(!epart.length){row.append(svg('text',{x:(left+right)/2,y:bottom-14,'text-anchor':'middle','font-size':12,fill:'#8a99a6'},'Rest'))}
+   for(const group of clusters.values()){
+    group.sort((a,b)=>b.midi-a.midi);
+    for(let j=0;j<group.length;j++){
+     const e=group[j],local=Math.max(0,e.start-m.start),availableDur=Math.min(e.start+e.duration,end)-Math.max(e.start,m.start);
+     let x=left+5+(right-left-11)*clamp(local/m.duration,0,.99),step=diatonic(e)-base,y=bottom-step*4;y=clamp(y,24,H-30);
+     if(j&&Math.abs(diatonic(e)-diatonic(group[j-1]))<=1)x+=7;
+     let g=svg('g',{class:'note-g','data-note-id':e.id,tabindex:'0',role:'button','aria-label':part.name+' '+shownName(e)+', '+e.duration.toFixed(2)+' beats',style:'--note-color:'+part.color});
+     // Ledger lines below and above the staff.
+     for(let k=-2;k>=step;k-=2)g.append(svg('line',{x1:x-8,y1:bottom-k*4,x2:x+8,y2:bottom-k*4,stroke:'#243846','stroke-width':.9}));
+     for(let k=10;k<=step;k+=2)g.append(svg('line',{x1:x-8,y1:bottom-k*4,x2:x+8,y2:bottom-k*4,stroke:'#243846','stroke-width':.9}));
+     const n=shownName(e),acc=n.includes('♯')?'♯':n.includes('♭')?'♭':'';
+     if(acc)g.append(svg('text',{x:x-13,y:y+4,'font-size':12,fill:'#243846'},acc));
+     const hol=availableDur>=1.98;
+     g.append(svg('ellipse',{cx:x,cy:y,rx:5.6,ry:3.7,transform:'rotate(-16 '+x+' '+y+')',fill:hol?'white':'#263e50',stroke:'#263e50','stroke-width':1.4,class:'head'}));
+     if(availableDur<3.98){let up=step<4,stemX=x+(up?5:-5),stemY=y+(up?-26:26);g.append(svg('line',{x1:stemX,y1:y,x2:stemX,y2:stemY,stroke:'#263e50','stroke-width':1.1}));if(availableDur<.76){const flags=availableDur<.19?3:availableDur<.38?2:1;for(let k=0;k<flags;k++){let yy=stemY+(up?7:-7)*k;g.append(svg('path',{d:'M '+stemX+' '+yy+' q 10 '+(up?6:-6)+' 6 '+(up?15:-15),fill:'none',stroke:'#263e50','stroke-width':1.4}))}}}
+     if(e.start<m.start-.001)g.append(svg('text',{x:x-5,y:y-10,'font-size':9,fill:'#647888'},'~'));
+     if(e.start+e.duration>end+.001)g.append(svg('path',{d:'M '+(x+6)+' '+(y+6)+' q 10 7 20 0',stroke:'#668297',fill:'none','stroke-width':1.2}));
+     if(show){let nameY=H-22-(j%2)*11;g.append(svg('text',{x:x,y:nameY,'text-anchor':'middle','font-size':11,'font-weight':650,fill:part.color,class:'note-name'},n))}
+     if(e.lyric&&j===0)g.append(svg('text',{x:x,y:H-5,'font-size':10,'text-anchor':'middle',fill:'#526879'},e.lyric.substring(0,16)));
+     let tit=svg('title',{},part.name+' '+n+' · '+e.duration.toFixed(3)+' beat(s)'+(e.lyric?' · '+e.lyric:''));g.append(tit);
+     g.addEventListener('click',event=>{event.stopPropagation();selectedId=e.id;previewNote(e.midi+trans,p);selectHighlight(e.id)});
+     g.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();selectedId=e.id;previewNote(e.midi+trans,p);selectHighlight(e.id)}});
+     row.append(g);
+    }
+   }
+   card.append(row)
+  }
+  grid.append(card)
+ }
+ lastMeasure=-1;lastHighlight='';updateUI(true)
+}
+function selectHighlight(id){document.querySelectorAll('.note-g').forEach(g=>{if(+g.dataset.noteId===id){g.querySelector('.head')?.setAttribute('stroke-width','3');g.querySelector('.head')?.setAttribute('stroke','#e39b36')}else{g.querySelector('.head')?.setAttribute('stroke-width','1.4');g.querySelector('.head')?.setAttribute('stroke','#263e50')}})}
+function renderKeyboard(){
+ let grid=$('keyboard');grid.innerHTML='';let mn=48,mx=72;for(const e of model.events){let n=clamp(e.midi+trans,0,127);mn=Math.min(mn,n);mx=Math.max(mx,n)}let low=clamp(Math.floor((mn-1)/12)*12,12,84),high=clamp(Math.ceil((mx+1)/12)*12,36,120);
+ // Keep at most seven octaves. Include the actual score range where practical.
+ if(high-low>84){low=Math.max(12,high-84)}
+ let whites=[];for(let n=low;n<=high;n++)if([0,2,4,5,7,9,11].includes(n%12))whites.push(n);
+ for(const n of whites){let d=document.createElement('div');d.className='white-key';d.dataset.midi=n;d.textContent=pitchName(n);d.title=pitchName(n);d.onpointerdown=()=>previewNote(n,'S');grid.append(d)}
+ for(let n=low;n<=high;n++)if(!whites.includes(n)){let idx=whites.findIndex(x=>x>n)-1;if(idx<0)continue;let d=document.createElement('div');d.className='black-key';d.dataset.midi=n;d.style.left=((idx+1)/whites.length*100-100/whites.length*.34)+'%';d.style.width=(100/whites.length*.68)+'%';d.title=pitchName(n);d.textContent=whites.length<25?pitchName(n):'';d.onpointerdown=()=>previewNote(n,'S');grid.append(d)}
+}
+function chordName(notes){let pcs=[...new Set(notes.map(n=>((Math.round(n)%12)+12)%12))];if(pcs.length<3)return '—';const pat=[[[0,4,7],'major'],[[0,3,7],'minor'],[[0,3,6],'dim'],[[0,4,8],'aug'],[[0,4,7,10],'7'],[[0,4,7,11],'maj7'],[[0,3,7,10],'m7'],[[0,5,7],'sus4'],[[0,2,7],'sus2']];for(const root of pcs){const a=pcs.map(x=>(x-root+12)%12).sort((a,b)=>a-b);for(const [p,name] of pat)if(a.join()===p.join()){let bass=Math.min(...notes)%12;let label=(usedFlat?FLAT:SHARP)[root]+' '+name;if(bass!==root)label+=' / '+(usedFlat?FLAT:SHARP)[bass];return label}}return '—'}
+function renderNow(active){
+ let parts=mode==='singer'?[solo]:availableParts().filter(p=>enabled.has(p));$('nowGrid').style.gridTemplateColumns='repeat('+Math.min(Math.max(parts.length,1),4)+',minmax(0,1fr))';
+ $('nowGrid').innerHTML=parts.map(p=>{let a=active.filter(e=>e.part===p);let names=[...new Set(a.map(shownName))].join('  ')||'Rest';return '<div class="now-card" style="--part:'+PARTS[p].color+'"><span>'+PARTS[p].name+'</span><strong>'+safeText(names)+'</strong></div>'}).join('');
+ $('chordReadout').textContent='Sounding chord: '+chordName(active.map(e=>e.midi+trans));let by=new Map();for(const e of active){const n=Math.round(clamp(e.midi+trans,0,127));if(!by.has(n))by.set(n,[]);by.get(n).push(PARTS[e.part].color)}
+ $('keyboard').querySelectorAll('[data-midi]').forEach(k=>{let c=by.get(+k.dataset.midi);k.classList.toggle('active',!!c);if(c)k.style.setProperty('--key-color',c.length===1?c[0]:'linear-gradient(90deg,'+c.join(',')+')')});
+}
+function updateUI(force=false){
+ if(!model)return;let b=playing?currentBeat():position;const mi=measureOf(b);let m=model.measures[mi];$('seek').value=b;$('clock').textContent=fmtTime(beatToSec(b)/speed)+' / '+fmtTime(beatToSec(model.length)/speed);$('measureReadout').textContent='Measure '+m.label;$('beatReadout').textContent='Beat '+(Math.floor((b-m.start)*model.meter.beatType/4+1.00001));
+ if(mi!==lastMeasure||force){document.querySelectorAll('.measure.current').forEach(x=>x.classList.remove('current'));let card=$('measure-'+mi);if(card){card.classList.add('current');if($('follow').checked&&mi!==lastScroll){const sc=$('scoreScroll');let x=card.offsetLeft-gridLeft();sc.scrollTo({left:Math.max(0,x-8),behavior:playing?'smooth':'auto'});lastScroll=mi}}lastMeasure=mi}
+ const audible=audibleParts();let active=model.events.filter(e=>audible.has(e.part)&&e.start<=b+.012&&e.start+e.duration>b+.001);
+ let key=active.map(e=>e.id).join(',')+'|'+trans+'|'+mode;
+ if(force||key!==lastHighlight){const set=new Set(active.map(e=>String(e.id)));$('scoreGrid').querySelectorAll('.note-g').forEach(g=>g.classList.toggle('active',set.has(g.dataset.noteId)));renderNow(active);lastHighlight=key}
+}
+function gridLeft(){return $('scoreGrid').offsetLeft}
+function refreshTransport(){$('playLabel').textContent=playing?'Pause':'Play';$('playIcon').innerHTML=playing?'<path d="M6 4h5v16H6zM14 4h5v16h-5z"/>':'<path d="M7 4l14 8-14 8z"/>';$('playBtn').setAttribute('aria-label',playing?'Pause':'Play')}
+function audioSetup(){if(!ctx){const AC=window.AudioContext||window.webkitAudioContext;if(!AC)throw Error('Web Audio is not supported in this browser.');ctx=new AC();masterGain=ctx.createGain();masterGain.gain.value=+$('master').value/100;masterGain.connect(ctx.destination)}if(ctx.state==='suspended')return ctx.resume();return Promise.resolve()}
+function makeTone(c,dest,n,start,duration,amp,instr,live=true){
+ n=clamp(n,0,127);duration=Math.max(.035,duration);const freq=440*Math.pow(2,(n-69)/12);let g=c.createGain(),attack=instr==='piano'?.009:instr==='voice'?.055:.025,release=instr==='piano'?.16:.09,stopAt=start+duration+release;
+ g.gain.setValueAtTime(.0001,start);g.gain.exponentialRampToValueAtTime(Math.max(.0002,amp),start+Math.min(attack,duration/3));
+ if(instr==='piano'){let steady=Math.max(.0002,amp*.27);g.gain.exponentialRampToValueAtTime(steady,start+Math.min(.22,duration*.70));g.gain.setValueAtTime(steady,start+duration)}else g.gain.setValueAtTime(Math.max(.0002,amp*.68),start+duration);
+ g.gain.exponentialRampToValueAtTime(.0001,stopAt);g.connect(dest);
+ const harmonics=instr==='organ'?[[1,.72],[2,.27],[3,.1]]:instr==='voice'?[[1,.74],[2,.19],[3,.10],[4,.05]]:[[1,.72],[2,.24],[3,.09],[4,.045]];
+ let os=[];for(const [h,v] of harmonics){let o=c.createOscillator(),og=c.createGain();o.type='sine';o.frequency.value=freq*h;og.gain.value=v;o.connect(og);og.connect(g);o.start(start);o.stop(stopAt+.02);os.push(o)}
+ const obj={os,g};if(live){activeNodes.add(obj);os[0].onended=()=>{activeNodes.delete(obj);try{g.disconnect()}catch{}}}return obj
+}
+function stopNodes(){for(const o of activeNodes){try{o.g.gain.cancelScheduledValues(ctx.currentTime);o.g.gain.setValueAtTime(.00001,ctx.currentTime);o.os.forEach(n=>{try{n.stop(ctx.currentTime+.005)}catch{}})}catch{}}activeNodes.clear()}
+async function previewNote(n,p){try{await audioSetup();makeTone(ctx,masterGain,n,ctx.currentTime+.01,.45,.11*(volumes[p]||.8),sound)}catch(e){status(e.message,'error')}}
+function loopBounds(){if(!$('loop').checked)return [0,model.length];let a=clamp(+$('loopStart').value||1,1,model.measures.length)-1,b=clamp(+$('loopEnd').value||model.measures.length,a+1,model.measures.length)-1;return [model.measures[a].start,model.measures[b].start+model.measures[b].duration]}
+function schedule(){
+ if(!playing)return;let b=currentBeat(),[ls,le]=loopBounds();
+ if(b>=le-.008||b>=model.length-.008){
+  if($('loop').checked){startPlayback(ls,true);return}
+  stopPlayback(false);position=model.length;updateUI(true);return
+ }
+ const limitSec=beatToSec(b)+.19*speed, audible=audibleParts();
+ while(nextEvent<eventsSorted.length){let e=eventsSorted[nextEvent];if(e.start>=le-.0001||beatToSec(e.start)>limitSec)break;nextEvent++;if(!audible.has(e.part))continue;
+  let when=baseClock+(beatToSec(e.start)-beatToSec(baseBeat))/speed,now=ctx.currentTime,du=(beatToSec(Math.min(e.start+e.duration,le))-beatToSec(e.start))/speed;
+  if(when+du<=now+.006)continue;let late=Math.max(0,now+.005-when);when=Math.max(now+.005,when);du=Math.max(.035,du-late);
+  makeTone(ctx,masterGain,e.midi+trans,when,du,.095*volumes[e.part]*(e.velocity||.8),sound)
+ }
+}
+function animation(){if(!playing)return;updateUI();raf=requestAnimationFrame(animation)}
+async function startPlayback(b=position,restart=false){try{
+ await audioSetup();if(!model.events.length)return;let [ls,le]=loopBounds();if(b>=le-.01||b<ls)b=ls;
+ clearInterval(scheduler);if(raf)cancelAnimationFrame(raf);stopNodes();position=b;baseBeat=b;baseClock=ctx.currentTime+.035;playing=true;
+ eventsSorted=model.events.slice();nextEvent=eventsSorted.findIndex(e=>e.start>=b-.00005);if(nextEvent<0)nextEvent=eventsSorted.length;
+ // Resume sustained notes when starting mid-measure.
+ const audible=audibleParts();for(const e of eventsSorted){if(e.start>=b-.00005)break;if(audible.has(e.part)&&e.start+e.duration>b+.005){let du=(beatToSec(Math.min(e.start+e.duration,le))-beatToSec(b))/speed;makeTone(ctx,masterGain,e.midi+trans,baseClock,du,.095*volumes[e.part]*(e.velocity||.8),sound)}}
+ schedule();scheduler=setInterval(schedule,45);refreshTransport();animation()
+ }catch(e){status('Playback error: '+e.message,'error')}}
+function stopPlayback(reset=false){if(playing)position=currentBeat();playing=false;clearInterval(scheduler);scheduler=null;if(raf)cancelAnimationFrame(raf);raf=null;if(ctx)stopNodes();if(reset)position=0;refreshTransport();if(model)updateUI(true)}
+function stop(){if(model)stopPlayback(true)}
+function seekTo(b){let was=playing;if(was)stopPlayback();position=clamp(b,0,model.length);lastHighlight='';updateUI(true);if(was)startPlayback(position)}
+function reschedule(change){const was=playing,b=currentBeat();if(was)stopPlayback();change();position=clamp(b,0,model.length);refreshTransport();updateUI(true);if(was)startPlayback(position)}
+function setMode(m){if(mode===m)return;reschedule(()=>{mode=m;if(mode==='singer'&&!availableParts().includes(solo))solo=availableParts()[0]||'S';renderHeading();renderVoices();renderScore()})}
+async function importFile(file){
+ if(!file)return;stopPlayback();const ext=file.name.split('.').pop().toLowerCase();
+ if(file.size>(ext==='pdf'?600:180)*1024*1024){status('File is too large for this player. Split the PDF or score into smaller files.','error');return}
+ try{
+  if(['pdf','png','jpg','jpeg','webp','tif','tiff'].includes(ext)){
+   scanFile=file;if(sourceURL)URL.revokeObjectURL(sourceURL);sourceURL=URL.createObjectURL(file);$('sourcePanel').classList.add('open');$('sourceToggle').textContent='Hide preview';let parent=$('sourcePreview');parent.innerHTML='';
+   if(ext==='pdf'){let d=document.createElement('div');d.className='status';d.textContent='PDF loaded. Open Transcribe PDF / photo to select the page and view the notation.';parent.append(d)}else{let im=document.createElement('img');im.src=sourceURL;im.className='source-frame';im.alt='Uploaded sheet music';parent.append(im)}
+   $('convertBtn').classList.remove('hidden');status(file.name+' is ready to preview. Open Transcribe PDF / photo to enter notes directly from the displayed page. The example/current score remains active until conversion.','warn');return;
+  }
+  status('Reading '+file.name+'…');$('importProgress').classList.remove('hidden');
+  let m;if(ext==='satb')m=parseProject(await file.text());else if(ext==='mxl')m=parseMusicXML(await unzipMXL(await file.arrayBuffer()),file.name);else if(ext==='mid'||ext==='midi')m=parseMIDI(await file.arrayBuffer(),file.name);else if(ext==='xml'||ext==='musicxml')m=parseMusicXML(await file.text(),file.name);else throw Error('Unsupported file type. Choose SATB, MusicXML, MXL, MIDI, PDF or an image.');
+  setModel(m);keepWork=true;autosave();if(m.warnings.length)status('Loaded '+file.name+'. Review the voice assignments.','warn');else status('Loaded '+file.name+'. Select a voice or press Play.','ok');
+ }catch(e){status(e.message,'error');console.error(e)}finally{$('importProgress').classList.add('hidden');$('fileInput').value=''}
+}
+function saveProject(){
+ const body=JSON.stringify({version:1,format:'No Limits SATB Studio',score:model});
+ const url=URL.createObjectURL(new Blob([body],{type:'application/json'})),a=document.createElement('a');a.href=url;
+ a.download=(model.title.replace(/[^a-zA-Z0-9_]+/g,'_')||'Practice')+'.satb';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);status('Practice file saved. Reopen it to retain your edits and voice assignments.','ok');
+}
+function parseProject(raw){
+ let d=JSON.parse(raw);if(d.format!=='No Limits SATB Studio'||d.version!==1||!d.score)throw Error('Invalid SATB practice file.');
+ let x=d.score;if(!Array.isArray(x.sources)||!Array.isArray(x.measures)||x.sources.length>200||x.measures.length>10000)throw Error('Invalid or oversized practice file.');
+ const meter={beats:clamp(Number(x.meter?.beats)||4,1,32),beatType:clamp(Number(x.meter?.beatType)||4,1,32)};
+ let sources=[],total=0;for(const [i,st] of x.sources.entries()){
+  if(!PARTS[st.assignment]||!Array.isArray(st.events))throw Error('Invalid voice assignment in practice file.');
+  let es=[];for(const e of st.events){
+   if(++total>150000)throw Error('Practice file has too many notes.');
+   if(!Number.isFinite(e.midi)||e.midi<0||e.midi>127||!Number.isFinite(e.start)||e.start<0||!Number.isFinite(e.duration)||e.duration<=0)throw Error('Invalid stored note.');
+   const parsed=typeof e.step==='string'&&LETTERS.includes(e.step)&&Number.isInteger(e.octave)&&Math.abs(e.alter||0)<=2?{step:e.step,alter:e.alter||0,octave:e.octave}:{};
+   es.push(makeEvent({midi:e.midi,start:e.start,duration:e.duration,velocity:clamp(Number(e.velocity)||.78,0,1),lyric:String(e.lyric||'').slice(0,500),...parsed,overridePart:PARTS[e.overridePart]?e.overridePart:undefined}));
+  }
+  sources.push({...source('saved-'+i,String(st.label||'Part').slice(0,200),es,'saved-'+i,1,1),assignment:st.assignment});
+ }
+ if(!total)throw Error('The practice file has no notes.');
+ let measures=x.measures.map((m,i)=>({label:String(m.label||i+1).slice(0,30),start:Number(m.start),duration:Number(m.duration),rawIndex:i}));
+ if(!measures.length||measures.some(m=>!Number.isFinite(m.start)||m.start<0||!Number.isFinite(m.duration)||m.duration<=0))throw Error('Invalid measures in practice file.');
+ return finalize({title:String(x.title||'Saved practice').slice(0,250),key:String(x.key||'Unknown key').slice(0,100),fifths:clamp(+x.fifths||0,-7,7),meter,measures,tempo:Array.isArray(x.tempo)?x.tempo.filter(t=>Number.isFinite(t.beat)&&t.beat>=0&&Number.isFinite(t.bpm)&&t.bpm>0):[],length:measures.at(-1).start+measures.at(-1).duration,sources,warnings:Array.isArray(x.warnings)?x.warnings.map(w=>String(w).slice(0,500)).slice(0,30):[],format:'SATB practice file'});
+}
+function openMap(){let c=$('mappingRows');c.innerHTML='';for(const s of model.sources.filter(s=>s.events.length)){let row=document.createElement('div');row.className='map-row';let a=document.createElement('div');let title=document.createElement('strong');title.textContent=s.label;let sm=document.createElement('small');sm.textContent=s.events.length+' notes · '+pitchName(Math.min(...s.events.map(e=>e.midi)))+' to '+pitchName(Math.max(...s.events.map(e=>e.midi)));a.append(title,sm);let sel=document.createElement('select');sel.dataset.source=s.id;for(const [p,v] of Object.entries(PARTS)){let op=document.createElement('option');op.value=p;op.textContent=v.name;op.selected=p===s.assignment;sel.append(op)}row.append(a,sel);c.append(row)}$('mapDialog').showModal()}
+function applyMap(){reschedule(()=>{for(const sel of $('mappingRows').querySelectorAll('select')){let s=model.sources.find(x=>x.id===sel.dataset.source);s.assignment=sel.value}model=finalize(model);enabled=new Set(availableParts());if(!availableParts().includes(solo))solo=availableParts()[0];renderAll()});keepWork=true;autosave();$('mapDialog').close()}
+function openManual(){let container=$('manualRows');container.innerHTML='';for(const p of ['S','A','T','B']){let row=document.createElement('div');row.className='manual-row';let l=document.createElement('label');l.textContent=PARTS[p].name;l.htmlFor='manual-'+p;let t=document.createElement('textarea');t.id='manual-'+p;t.placeholder='C4:1 D4:1 E4:2';row.append(l,t);container.append(row)}$('manualError').classList.add('hidden');$('manualDialog').showModal()}
+function editOpen(){let e=model.events.find(e=>e.id===selectedId);if(!e){e=model.events.find(x=>audibleParts().has(x.part)&&x.start>=position-.01);if(e)selectedId=e.id}
+ if(!e){status('Choose a note in the score first.','warn');return}
+ $('editDescription').textContent=PARTS[e.part].name+' · measure '+model.measures[measureOf(e.start)].label;$('editPitch').value=pitchName(e.midi);$('editDuration').value=e.duration;$('editStart').value=e.start;$('editPart').value=e.part;$('editLyric').value=e.lyric||'';$('editStatus').classList.add('hidden');$('editDialog').showModal()
+}
+function editSave(remove=false){try{let s=model.sources.find(x=>x.events.some(e=>e.id===selectedId));if(!s)throw Error('Select a note.');let idx=s.events.findIndex(e=>e.id===selectedId);
+ let ch=null;if(!remove){let p=parsePitch($('editPitch').value),du=+$('editDuration').value,start=+$('editStart').value;if(!Number.isFinite(du)||du<=0||!Number.isFinite(start)||start<0)throw Error('Duration must be positive and start must be zero or greater.');ch={...s.events[idx],...p,start,duration:du,overridePart:$('editPart').value,lyric:$('editLyric').value}}
+ reschedule(()=>{if(remove)s.events.splice(idx,1);else s.events[idx]=ch;let end=Math.max(model.length,...model.sources.flatMap(x=>x.events.map(e=>e.start+e.duration)));if(end>model.length+.0001){let last=model.measures.at(-1);let extra=makeMeasures(end-model.length,model.meter);for(let m of extra)model.measures.push({...m,label:String(model.measures.length+1),start:m.start+model.length});model.length=end};model=finalize(model);enabled=new Set(availableParts());renderAll()});keepWork=true;autosave();$('editDialog').close();status('Note '+(remove?'deleted.':'updated.'),'ok')
+ }catch(e){$('editStatus').textContent=e.message;$('editStatus').className='status error'}}
+// Scan-to-score workspace. PDF.js loads from a CDN on first use.
+let scanDoc=null,scanBitmap=null,scanPg=1,scanRot=0,scanZoom=1,scanBase=null,scanCal=null,scanCalStep=0,scanStaffs=[],scanDraft={S:[],A:[],T:[],B:[]},scanCursors={S:0,A:0,T:0,B:0},scanOrder=[],scanMarkers=[],scanBusy=false,scanLoadedFile=null;
+let pdfModulePromise=null;
+const PDFJS='https://cdn.jsdelivr.net/npm/pdfjs-dist@5.6.205/legacy/build/';
+async function getPDFModule(){if(!pdfModulePromise)pdfModulePromise=import(PDFJS+'pdf.min.mjs').then(lib=>{lib.GlobalWorkerOptions.workerSrc=PDFJS+'pdf.worker.min.mjs';return lib}).catch(e=>{pdfModulePromise=null;throw e});return pdfModulePromise}
+function resetScanDraft(){scanDraft={S:[],A:[],T:[],B:[]};scanCursors={S:0,A:0,T:0,B:0};scanOrder=[];scanMarkers=[];scanRefresh()}
+function scanRefresh(){let v=$('scanVoice').value;$('scanAt').value=String(+((scanCursors[v]||0).toFixed(5)));$('scanCounts').innerHTML=['S','A','T','B'].map(p=>'<div style="--part:'+PARTS[p].color+'"><strong>'+PARTS[p].name+'</strong><span>'+scanDraft[p].length+' notes</span></div>').join('')}
+function scanSetStatus(s,kind=''){let el=$('scanCalStatus');el.textContent=s;el.className='status '+kind}
+async function scanEditorOpen(){if(!scanFile)return;stopPlayback();$('scanEditor').showModal();if(scanLoadedFile===scanFile&&scanBase){scanDraw();return}scanLoadedFile=scanFile;scanPg=1;scanRot=0;scanZoom=1;scanBase=null;if(scanDoc)try{await scanDoc.destroy()}catch{}scanDoc=null;scanBitmap=null;resetScanDraft();$('scanTitle').value=scanFile.name.replace(/\.[^.]+$/,'');scanSetStatus('Opening the score…');
+ try{if(scanFile.name.toLowerCase().endsWith('.pdf')){let pdf=await getPDFModule(),file=scanFile,chunk=262144;
+ class LocalFileRange extends pdf.PDFDataRangeTransport {requestDataRange(begin,end){file.slice(begin,end).arrayBuffer().then(b=>this.onDataRange(begin,new Uint8Array(b))).catch(e=>scanSetStatus('PDF read failed: '+e.message,'error'))}}
+ let initial=new Uint8Array(await file.slice(0,chunk).arrayBuffer()),transport=new LocalFileRange(file.size,initial);
+ scanDoc=await pdf.getDocument({range:transport,rangeChunkSize:chunk,useWasm:false,isEvalSupported:false,disableAutoFetch:true,disableStream:true}).promise}else{
+ let u=URL.createObjectURL(scanFile);try{scanBitmap=await new Promise((yes,no)=>{let img=new Image();img.onload=()=>yes(img);img.onerror=()=>no(Error('This image type cannot be decoded. Try PNG or JPG.'));img.src=u})}finally{URL.revokeObjectURL(u)}
+ }await scanRenderPage()}catch(e){scanSetStatus('Cannot open this scan: '+e.message+'. You can still enter the notes manually.','error');scanLoadedFile=null}}
+async function scanRenderPage(){if(scanBusy)return;scanBusy=true;scanCal=null;scanCalStep=0;scanStaffs=[];scanSetStatus('Preparing page…');let c=document.createElement('canvas');try{
+ if(scanDoc){let p=await scanDoc.getPage(scanPg),v0=p.getViewport({scale:1,rotation:(p.rotate+scanRot)%360}),v=p.getViewport({scale:Math.min(2.5,1800/v0.width,2400/v0.height),rotation:(p.rotate+scanRot)%360});c.width=Math.round(v.width);c.height=Math.round(v.height);await p.render({canvasContext:c.getContext('2d'),viewport:v,canvas:c}).promise}
+ else if(scanBitmap){let w=scanBitmap.naturalWidth,h=scanBitmap.naturalHeight,r=scanRot%180===90,scale=Math.min(1,2000/(r?h:w),2600/(r?w:h));c.width=Math.round((r?h:w)*scale);c.height=Math.round((r?w:h)*scale);let g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.translate(c.width/2,c.height/2);g.rotate(scanRot*Math.PI/180);g.scale(scale,scale);g.drawImage(scanBitmap,-w/2,-h/2)}
+ else throw Error('No page loaded.');
+ scanBase=c;scanStaffs=detectStaffs(c.getContext('2d').getImageData(0,0,c.width,c.height).data,c.width,c.height);const sel=$('scanStaff');sel.replaceChildren(new Option('Choose detected staff',''));for(let i=0;i<scanStaffs.length;i++)sel.add(new Option('Staff '+(i+1)+' from top',String(i)));
+ $('scanPage').textContent='Page '+scanPg+' / '+(scanDoc?scanDoc.numPages:1);$('scanJump').max=scanDoc?scanDoc.numPages:1;$('scanJump').value=scanPg;$('scanGo').disabled=!scanDoc;$('scanPrev').disabled=scanPg<=1;$('scanNext').disabled=scanPg>=(scanDoc?scanDoc.numPages:1);
+ scanSetStatus(scanStaffs.length?'Detected '+scanStaffs.length+' possible staves. Choose one or calibrate manually.':'No reliable staff detected. Use Calibrate staff manually and click bottom then top line.','warn');scanDraw()
+ }catch(e){scanSetStatus('Could not display page: '+e.message,'error')}finally{scanBusy=false}}
+function detectStaffs(bytes,w,h){ // Horizontal projection for clean scans; never used to infer rhythms.
+ const x0=Math.floor(w*.06),x1=Math.floor(w*.94),step=Math.max(1,Math.floor(w/1100));let profile=new Float64Array(h);
+ for(let y=0;y<h;y++){let sum=0,run=0,longest=0;for(let x=x0;x<x1;x+=step){let k=(y*w+x)*4;let dark=(bytes[k]*.299+bytes[k+1]*.587+bytes[k+2]*.114)<140;if(dark){sum++;run++;longest=Math.max(longest,run)}else run=0}profile[y]=.65*sum/((x1-x0)/step)+.35*longest/((x1-x0)/step)}
+ let peaks=[];for(let y=1;y<h-1;){if(profile[y]<.18){y++;continue}let a=y,b=y,val=profile[y];while(b+1<h&&profile[b+1]>=.18){b++;val=Math.max(val,profile[b])}let weights=0,weighted=0;for(let k=a;k<=b;k++){weights+=profile[k];weighted+=k*profile[k]}peaks.push({y:weighted/weights,score:val});y=b+1}
+ let candidates=[];for(let i=0;i<peaks.length;i++){for(let j=i+1;j<Math.min(i+7,peaks.length);j++){let d=peaks[j].y-peaks[i].y;if(d<3||d>h/30)continue;let found=[peaks[i]],good=true;for(let n=1;n<=4;n++){let target=peaks[i].y+n*d,near=peaks.reduce((best,p)=>Math.abs(p.y-target)<Math.abs(best.y-target)?p:best,peaks[0]);if(Math.abs(near.y-target)>Math.max(1.6,d*.19)||found.includes(near)){good=false;break}found.push(near)}if(good){let spacing=(found[4].y-found[0].y)/4,score=found.reduce((a,p)=>a+p.score,0);candidates.push({bottom:found[4].y,top:found[0].y,spacing,score})}}}
+ let out=[];for(let c of candidates.sort((a,b)=>b.score-a.score)){if(!out.some(p=>Math.abs(p.bottom-c.bottom)<Math.max(p.spacing,c.spacing)*3||Math.max(p.top,c.top)<Math.min(p.bottom,c.bottom)))out.push(c)}return out.sort((a,b)=>a.top-b.top).slice(0,50)
+}
+function scanDraw(){if(!scanBase)return;let canvas=$('scanCanvas');canvas.width=scanBase.width;canvas.height=scanBase.height;let g=canvas.getContext('2d');g.drawImage(scanBase,0,0);canvas.style.width=Math.max(240,Math.min($('scanCanvasWrap').clientWidth-8,scanBase.width)*scanZoom)+'px';canvas.style.height='auto';
+ g.save();g.lineWidth=Math.max(1,canvas.width/1000);g.setLineDash([8,6]);if(scanCal){g.strokeStyle='#1875c9';for(let i=0;i<5;i++){let y=scanCal.bottom-i*scanCal.spacing;g.beginPath();g.moveTo(0,y);g.lineTo(canvas.width,y);g.stroke()}}else if(scanCalStep===2){g.strokeStyle='#1875c9';g.beginPath();g.moveTo(0,scanCalBottom);g.lineTo(canvas.width,scanCalBottom);g.stroke()}g.restore();
+ for(let m of scanMarkers){if(m.pg!==scanPg||m.rot!==scanRot)continue;g.strokeStyle=PARTS[m.part].color;g.lineWidth=2.5;g.beginPath();g.arc(m.x,m.y,Math.max(7,(m.spacing||10)*.58),0,Math.PI*2);g.stroke()}
+}
+let scanCalBottom=0;
+function scanPitchAt(y,bottom,spacing,clef,fifths,acc){let idx=(clef==='bass'?2*7+4:clef==='tenor8'?3*7+2:4*7+2)+Math.round((bottom-y)/(spacing/2));let octave=Math.floor(idx/7),step=LETTERS[((idx%7)+7)%7];let sharp=['F','C','G','D','A','E','B'],flat=['B','E','A','D','G','C','F'];let alter=acc==='key'?(fifths>0&&sharp.slice(0,fifths).includes(step)?1:fifths<0&&flat.slice(0,-fifths).includes(step)?-1:0):+acc;return parsePitch(step+(alter>0?'#'.repeat(alter):'b'.repeat(-alter))+octave)}
+function recordScanClick(ev){if(!scanBase)return;let r=$('scanCanvas').getBoundingClientRect(),x=(ev.clientX-r.left)*scanBase.width/r.width,y=(ev.clientY-r.top)*scanBase.height/r.height;
+ if(scanCalStep===1){scanCalBottom=y;scanCalStep=2;scanSetStatus('Now click the TOP line of that same staff.');scanDraw();return}if(scanCalStep===2){if(scanCalBottom-y<8){scanSetStatus('Choose a top line above the bottom line.','error');return}scanCal={bottom:scanCalBottom,top:y,spacing:(scanCalBottom-y)/4};scanCalStep=0;scanSetStatus('Staff calibrated. Click note heads on this staff.','ok');scanDraw();return}
+ if(!scanCal){scanSetStatus('Choose a detected staff or calibrate before entering notes.','warn');return}
+ if(y>scanCal.bottom+scanCal.spacing*5||y<scanCal.top-scanCal.spacing*5){scanSetStatus('Click within the selected staff or its nearby ledger lines.','warn');return}
+ try{let p=scanPitchAt(y,scanCal.bottom,scanCal.spacing,$('scanClef').value,+$('scanKey').value,$('scanAcc').value),v=$('scanVoice').value,du=+$('scanDuration').value,st=Math.max(0,+$('scanAt').value||0);if($('scanChord').checked&&scanDraft[v].length)st=scanDraft[v].at(-1).start;
+ let e=makeEvent({...p,start:st,duration:du,lyric:$('scanLyric').value.trim()});scanDraft[v].push(e);scanOrder.push({part:v,id:e.id,old:scanCursors[v]});scanCursors[v]=Math.max(scanCursors[v],st+du);scanMarkers.push({part:v,id:e.id,x,y,pg:scanPg,rot:scanRot,spacing:scanCal.spacing});$('scanPitch').textContent=p.step+(p.alter>0?'♯'.repeat(p.alter):'♭'.repeat(-p.alter))+p.octave+' · '+PARTS[v].name; $('scanLyric').value='';scanRefresh();scanDraw();previewNote(p.midi,v)
+ }catch(e){scanSetStatus(e.message,'error')}}
+function scanUndo(){let last=scanOrder.pop();if(!last)return;if(last.id){scanDraft[last.part]=scanDraft[last.part].filter(e=>e.id!==last.id);scanMarkers=scanMarkers.filter(m=>m.id!==last.id)}scanCursors[last.part]=last.old;scanRefresh();scanDraw()}
+function scanBuild(){try{let sources=[],end=0;for(let p of ['S','A','T','B']){if(scanDraft[p].length){let s=source('scan-'+p,PARTS[p].name,scanDraft[p].map(e=>({...e})),p,1,1);s.assignment=p;sources.push(s)}end=Math.max(end,scanCursors[p])}if(!sources.length)throw Error('Click at least one note or use the manual note entry tool.');let [beats,beatType]=$('scanMeter').value.split('/').map(Number),meter={beats,beatType},fifths=+$('scanKey').value,bpm=clamp(+$('scanBpm').value||80,30,240);let m=finalize({title:$('scanTitle').value||'Transcribed score',key:keyName(fifths),fifths,meter,measure:[],measures:makeMeasures(end,meter),tempo:[{beat:0,bpm}],length:end,sources,warnings:['Transcribed by clicking staff positions. Verify pitch, duration, starting position, accidentals and voice assignments.'],format:'Scan transcription'});setModel(m);keepWork=true;scanSaved=scanOrder.length;autosave();$('scanEditor').close()}catch(e){scanSetStatus(e.message,'error')}}
+$('scanCanvas').addEventListener('click',recordScanClick);$('scanVoice').onchange=()=>{let v=$('scanVoice').value;$('scanClef').value=v==='T'||v==='B'?'bass':'treble';scanRefresh()};$('scanStaff').onchange=()=>{let val=$('scanStaff').value;if(val==='')return;scanCal=scanStaffs[+val];scanCalStep=0;scanSetStatus('Staff '+(+val+1)+' selected. Click note heads on this staff.','ok');scanDraw()};$('scanCalibrate').onclick=()=>{scanCal=null;scanCalStep=1;$('scanStaff').value='';scanSetStatus('Click the BOTTOM line of the staff you want.');scanDraw()};$('scanUndo').onclick=scanUndo;$('scanRest').onclick=()=>{let v=$('scanVoice').value;scanOrder.push({part:v,old:scanCursors[v]});scanCursors[v]=Math.max(scanCursors[v],Math.max(0,+$('scanAt').value||0)+ +$('scanDuration').value);scanRefresh()};
+$('scanClearVoice').onclick=()=>{let v=$('scanVoice').value;if(!confirm('Clear all transcribed '+PARTS[v].name+' notes?'))return;scanDraft[v]=[];scanCursors[v]=0;scanOrder=scanOrder.filter(a=>a.part!==v);scanMarkers=scanMarkers.filter(m=>m.part!==v);scanRefresh();scanDraw()};
+$('scanReset').onclick=()=>{if(confirm('Clear all transcribed notes?')){resetScanDraft();scanDraw()}};$('scanBuild').onclick=scanBuild;
+$('scanGo').onclick=()=>{if(!scanBusy&&scanDoc){scanPg=clamp(Math.round(+$('scanJump').value||1),1,scanDoc.numPages);scanRenderPage()}};$('scanPrev').onclick=()=>{if(!scanBusy&&scanPg>1){scanPg--;scanRenderPage()}};$('scanNext').onclick=()=>{if(!scanBusy&&scanDoc&&scanPg<scanDoc.numPages){scanPg++;scanRenderPage()}};$('scanRotate').onclick=()=>{if(!scanBusy){scanRot=(scanRot+90)%360;scanRenderPage()}};$('scanZoomIn').onclick=()=>{scanZoom=Math.min(3,scanZoom*1.25);scanDraw()};$('scanZoomOut').onclick=()=>{scanZoom=Math.max(.65,scanZoom/1.25);scanDraw()};
+function wavBlob(buffer){const channels=buffer.numberOfChannels,frames=buffer.length,sampleRate=buffer.sampleRate,ab=new ArrayBuffer(44+frames*channels*2),dv=new DataView(ab);function str(i,s){for(let k=0;k<s.length;k++)dv.setUint8(i+k,s.charCodeAt(k))}str(0,'RIFF');dv.setUint32(4,ab.byteLength-8,true);str(8,'WAVE');str(12,'fmt ');dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,channels,true);dv.setUint32(24,sampleRate,true);dv.setUint32(28,sampleRate*channels*2,true);dv.setUint16(32,channels*2,true);dv.setUint16(34,16,true);str(36,'data');dv.setUint32(40,frames*channels*2,true);let bs=Array.from({length:channels},(_,i)=>buffer.getChannelData(i)),pos=44;for(let i=0;i<frames;i++)for(let ch=0;ch<channels;ch++){let v=clamp(bs[ch][i],-1,1);dv.setInt16(pos,v<0?v*32768:v*32767,true);pos+=2}return new Blob([ab],{type:'audio/wav'})}
+async function exportWav(){let btn=$('exportBtn');let audible=audibleParts();let [ls,le]=loopBounds();if(!audible.size){status('Enable a voice to export audio.','warn');return}let length=(beatToSec(le)-beatToSec(ls))/speed+.3;if(length>1200){status('Export a shorter measure range (maximum 20 minutes).','warn');return}btn.disabled=true;btn.textContent='Rendering…';try{let AC=window.OfflineAudioContext||window.webkitOfflineAudioContext;if(!AC)throw Error('Offline audio export not supported by this browser.');let sr=22050,O=new AC(1,Math.ceil(length*sr),sr),g=O.createGain();g.gain.value=+$('master').value/100;g.connect(O.destination);for(const e of model.events)if(audible.has(e.part)&&e.start<le&&e.start+e.duration>ls){let start=Math.max(e.start,ls),end=Math.min(e.start+e.duration,le);makeTone(O,g,e.midi+trans,(beatToSec(start)-beatToSec(ls))/speed,(beatToSec(end)-beatToSec(start))/speed,.095*volumes[e.part]*(e.velocity||.8),sound,false)}let b=await O.startRendering(),url=URL.createObjectURL(wavBlob(b)),a=document.createElement('a');a.href=url;a.download=(model.title.replace(/[^\w\-]+/g,'_')||'Score')+'_'+(mode==='singer'?PARTS[solo].name:'Selected_Voices')+'.wav';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);status('Audio exported as WAV.','ok')}catch(e){status('Export failed: '+e.message,'error')}finally{btn.textContent='Export audio';btn.disabled=false}}
+$('dropzone').onclick=()=>$('fileInput').click();$('dropzone').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('fileInput').click()}};
+$('fileInput').onchange=e=>importFile(e.target.files[0]);$('dropzone').ondragover=e=>{e.preventDefault();$('dropzone').classList.add('drag')};$('dropzone').ondragleave=()=>$('dropzone').classList.remove('drag');$('dropzone').ondrop=e=>{e.preventDefault();$('dropzone').classList.remove('drag');importFile(e.dataTransfer.files[0])};
+$('demoBtn').onclick=()=>{autosave();keepWork=false;setModel(example())};$('saveProjectBtn').onclick=saveProject;$('singerBtn').onclick=()=>setMode('singer');$('musicianBtn').onclick=()=>setMode('musician');$('mapBtn').onclick=openMap;$('applyMap').onclick=applyMap;$('manualBtn').onclick=openManual;$('manualApply').onclick=()=>{try{let pat={};for(const p of ['S','A','T','B'])pat[p]=$('manual-'+p).value;setModel(buildManual($('manualTitle').value,clamp(+$('manualBpm').value||80,30,240),$('manualTime').value,pat));keepWork=true;autosave();$('manualDialog').close()}catch(e){$('manualError').textContent=e.message;$('manualError').className='status error'}};
+$('selectAllBtn').onclick=()=>reschedule(()=>{enabled=new Set(availableParts());renderHeading();renderVoices();renderScore()});$('playBtn').onclick=()=>playing?stopPlayback():startPlayback();$('stopBtn').onclick=()=>stopPlayback(true);$('startBtn').onclick=()=>seekTo(0);
+$('seek').oninput=e=>seekTo(+e.target.value);$('speed').onchange=e=>reschedule(()=>{speed=+e.target.value});$('instrument').onchange=e=>reschedule(()=>{sound=e.target.value});$('transpose').onchange=e=>reschedule(()=>{trans=+e.target.value;renderScore();renderKeyboard()});$('master').oninput=e=>{if(masterGain)masterGain.gain.setValueAtTime(+e.target.value/100,ctx.currentTime)};
+$('loop').onchange=()=>reschedule(()=>{});for(const id of ['loopStart','loopEnd'])$(id).onchange=()=>reschedule(()=>{let a=clamp(+$('loopStart').value||1,1,model.measures.length),b=clamp(+$('loopEnd').value||model.measures.length,a,model.measures.length);$('loopStart').value=a;$('loopEnd').value=b});
+$('showNames').onchange=renderScore;$('follow').onchange=()=>updateUI(true);$('editBtn').onclick=editOpen;$('saveNote').onclick=()=>editSave(false);$('deleteNote').onclick=()=>editSave(true);$('helpBtn').onclick=()=>$('helpDialog').showModal();$('exportBtn').onclick=exportWav;$('convertBtn').onclick=scanEditorOpen;
+$('sourceToggle').onclick=()=>{let el=$('sourcePreview');let hide=el.classList.toggle('hidden');$('sourceToggle').textContent=hide?'Show preview':'Hide preview'};
+for(const el of document.querySelectorAll('[data-close]'))el.onclick=()=>$(el.dataset.close).close();
+document.addEventListener('keydown',e=>{if(/INPUT|SELECT|TEXTAREA|BUTTON/.test(e.target.tagName)||document.querySelector('dialog[open]'))return;if(e.code==='Space'){e.preventDefault();playing?stopPlayback():startPlayback()}else if(e.key==='ArrowLeft'){e.preventDefault();seekTo(currentBeat()-1)}else if(e.key==='ArrowRight'){e.preventDefault();seekTo(currentBeat()+1)}});
+// Expose a small diagnostic interface for browser-based self-tests.
+window.SATBStudio={parseMusicXML,parseMIDI,unzipMXL,buildManual,scanPitchAt,detectStaffs,parseProject,setModel,getModel:()=>model,getAudible:()=>[...audibleParts()],getPosition:()=>currentBeat(),seekTo,stop:()=>stopPlayback(true),play:()=>startPlayback(),getMode:()=>mode};
+// Keep the last imported or edited score on this device.
+const AUTOSAVE='nlSatbStudio';let keepWork=false,scanSaved=0;
+function autosave(){if(!keepWork)return;try{localStorage.setItem(AUTOSAVE,JSON.stringify({version:1,format:'No Limits SATB Studio',score:model}))}catch{status('This score is too large to keep automatically. Use Save practice file.','warn')}}
+window.addEventListener('pagehide',autosave);document.addEventListener('visibilitychange',()=>{if(document.hidden)autosave()});
+window.addEventListener('beforeunload',e=>{if(scanOrder.length>scanSaved){e.preventDefault();e.returnValue=''}});
+setModel(example());
+try{const raw=localStorage.getItem(AUTOSAVE);if(raw){setModel(parseProject(raw));keepWork=true;status('Your last score was restored.','ok')}}catch{}
+</script>
+</body>
+</html>
